@@ -12,12 +12,11 @@
 //! - **Noise** is Gaussian, added to the sensor's values (1 = white) with variance `a · signal + b`: a shot-noise and a
 //!   read-noise term. Low: `a` = 2·10⁻⁵, `b` = 10⁻⁷ (about 50 000 electrons to white). High: `a` = 1.25·10⁻³,
 //!   `b` = 1.5·10⁻⁵ (about 800 electrons to white, 3 electrons of read noise). The generator has a fixed seed.
-//! - **Raw files** have no full-colour truth, so one is made: each 2 × 2 Bayer cell of the decoded raw becomes one RGB
-//!   pixel (the two greens averaged), which is mosaiced again with the camera's pattern. The limits: the picture has
-//!   half the resolution; the three colours of a truth pixel were sampled half a pixel apart, so edges carry slight
-//!   false colour in the truth itself; the truth keeps the raw's own noise, so a method that smooths it away scores
-//!   worse for it; and the detail was filtered by the lens for the full grid, so it is sharper relative to the new
-//!   pixels than a camera's own picture. Pixels near clipped cells are left out.
+//! - **Raw files** have no full-colour truth, so one is made at a quarter of the size: every colour is averaged with
+//!   the same tent, 4 photosites in radius and centred on the same point, so the three colours line up; the result is
+//!   mosaiced again with the camera's pattern. Scored linear and sRGB-encoded (as seen on a display). The limits: the
+//!   truth is a small picture, sharper or softer than a camera's own, and keeps a little of the raw's own noise.
+//!   Pixels near clipped samples are left out.
 
 use std::error::Error;
 use std::hint::black_box;
@@ -329,15 +328,15 @@ fn rims(rggb: &Cfa) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// The half-size full-colour truth of a raw, white-balanced, its pattern, its gains, and the pixels to score.
+/// The quarter-size full-colour truth of a raw, white-balanced, its pattern, its gains, and the pixels to score.
 fn binned_truth(path: &str) -> Result<(Rgb32f, Cfa, [f32; 3], Vec<bool>), Box<dyn Error>> {
     let raw = craft_raw::decode(&std::fs::read(path)?)?;
     let n = raw.normalized()?;
     let cfa = n.cfa.clone().filter(|c| n.cpp == 1 && c.is_bayer()).ok_or("not a Bayer mosaic")?;
     let crop = raw.develop_crop(n.width, n.height);
     let wb = raw.wb_multipliers.map_or(DAYLIGHT, |m| [m[0] / m[1], 1.0, m[2] / m[1]]);
-    // an even size of whole cells inside the default crop
-    let (w, h) = (crop.width / 2, crop.height / 2);
+    // blocks of 4 x 4 photosites, without the outermost, whose tents reach outside the crop
+    let (w, h) = ((crop.width / 4).saturating_sub(2), (crop.height / 4).saturating_sub(2));
     if w <= 4 * BORDER || h <= 4 * BORDER {
         return Err("too small".into());
     }
@@ -346,14 +345,18 @@ fn binned_truth(path: &str) -> Result<(Rgb32f, Cfa, [f32; 3], Vec<bool>), Box<dy
     for (i, p) in truth.data.iter_mut().enumerate() {
         let mut sum = [0f32; 3];
         let mut count = [0f32; 3];
-        for k in 0..4 {
-            let (x, y) = (crop.x + 2 * (i % w) + k % 2, crop.y + 2 * (i / w) + k / 2);
+        // the tent is centred between the block's middle photosites and reaches 8 of them each way
+        let tent = |k: usize| 1.0 - (k as f32 - 3.5).abs() / 4.0;
+        for k in 0..64 {
+            let (kx, ky) = (k % 8, k / 8);
+            let (x, y) = (crop.x + 4 * (i % w) + 2 + kx, crop.y + 4 * (i / w) + 2 + ky);
             let (c, v) = (cfa.color_at(x, y) as usize, n.data[y * n.width + x]);
-            sum[c] += v;
-            count[c] += 1.0;
+            let t = tent(kx) * tent(ky);
+            sum[c] += t * v;
+            count[c] += t;
             clipped[i] |= v >= 0.98;
         }
-        *p = std::array::from_fn(|c| sum[c] / count[c].max(1.0) * wb[c]);
+        *p = std::array::from_fn(|c| sum[c] / count[c].max(1e-6) * wb[c]);
     }
     let keep = (0..w * h)
         .map(|i| {
@@ -369,17 +372,35 @@ fn from_raw(path: &str) -> Result<(), Box<dyn Error>> {
     let kept = keep.iter().filter(|&&k| k).count() as f64 / keep.len() as f64;
     let name = std::path::Path::new(path).file_name().map_or_else(|| path.into(), |f| f.to_string_lossy().into_owned());
     println!("\n### {name}: {} × {} binned truth, {:.1} % scored", truth.width, truth.height, kept * 100.0);
-    header("clean CPSNR | clean luma | low CPSNR | low luma | high CPSNR | high luma");
     let raws = [None, Some(LOW), Some(HIGH)].map(|noise| raw_of(&truth, &cfa, wb, noise));
+    let shown = encoded(&truth);
+    let (mut linear, mut display) = (Vec::new(), Vec::new());
     for m in METHODS {
-        let mut row = format!("| {m:?} |");
+        let (mut a, mut b) = (format!("| {m:?} |"), format!("| {m:?} |"));
         for raw in &raws {
-            let s = score(&develop(raw, m, wb)?, &truth, &keep);
-            row += &format!(" {:.2} | {:.2} |", s.cpsnr, s.luma);
+            let out = develop(raw, m, wb)?;
+            for (row, s) in [(&mut a, score(&out, &truth, &keep)), (&mut b, score(&encoded(&out), &shown, &keep))] {
+                *row += &format!(" {:.2} | {:.2} | {:.5} |", s.cpsnr, s.luma, s.chroma);
+            }
         }
-        println!("{row}");
+        linear.push(a);
+        display.push(b);
+    }
+    for (label, rows) in [("linear", linear), ("sRGB-encoded", display)] {
+        println!("\n{label}:");
+        header("clean CPSNR | luma | chroma RMSE | low CPSNR | luma | chroma RMSE | high CPSNR | luma | chroma RMSE");
+        rows.iter().for_each(|r| println!("{r}"));
     }
     Ok(())
+}
+
+/// `img` with the sRGB transfer curve, limited to 0..=1.
+fn encoded(img: &Rgb32f) -> Rgb32f {
+    let curve = |v: f32| {
+        let v = v.clamp(0.0, 1.0);
+        if v <= 0.003_130_8 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
+    };
+    Rgb32f::from_fn(img.width, img.height, |x, y| img.get(x, y).map(curve))
 }
 
 fn threads() -> usize {
