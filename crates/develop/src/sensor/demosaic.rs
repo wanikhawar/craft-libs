@@ -7,6 +7,8 @@
 //! - [`Method::Ppg`] — Patterned Pixel Grouping (Chuan-kai Lin): gradient-selected green, colour-difference R/B.
 //! - [`Method::Ahd`] — Adaptive Homogeneity-Directed (Hirakawa & Parks, IEEE TIP 2005): horizontal/vertical
 //!   candidates chosen per pixel by CIELab homogeneity. The quality default for Bayer sensors.
+//! - [`Method::Lmmse`] — directional linear minimum mean square-error estimation (Zhang & Wu, IEEE TIP 2005):
+//!   horizontal and vertical green-minus-colour differences, each denoised and fused by their error variances.
 //! - Non-Bayer patterns (X-Trans, …) always use `xtrans::directional`, our own edge-weighted colour-difference
 //!   interpolation.
 //!
@@ -14,9 +16,12 @@
 
 mod ahd;
 pub(super) mod bilinear;
+mod lmmse;
 pub(super) mod malvar;
 mod ppg;
 mod xtrans;
+
+pub(crate) use lmmse::ClipGuard;
 
 use super::{Cfa, Normalized, Rect, Rgb32f};
 use serde::{Deserialize, Serialize};
@@ -28,6 +33,7 @@ pub enum Method {
     #[default]
     Ahd,
     Malvar,
+    Lmmse,
 }
 
 pub(super) fn mosaic_method(cfa: &Cfa, w: usize, h: usize, method: Method) -> Method {
@@ -110,6 +116,7 @@ pub fn demosaic(n: &Normalized, method: Method) -> Rgb32f {
                 Method::Ppg => ppg::ppg(&m),
                 Method::Ahd => ahd::ahd(&m),
                 Method::Malvar => malvar::malvar(&m),
+                Method::Lmmse => lmmse::lmmse(&m),
             }
         }
     }
@@ -194,7 +201,7 @@ mod tests {
         let img = Rgb32f::filled(17, 13, [0.3, 0.55, 0.8]);
         for pat in ["RGGB", "BGGR", "GRBG", "GBRG"] {
             let cfa = Cfa::bayer(pat).unwrap();
-            for m in [Method::Bilinear, Method::Malvar, Method::Ppg, Method::Ahd] {
+            for m in [Method::Bilinear, Method::Malvar, Method::Ppg, Method::Ahd, Method::Lmmse] {
                 let out = run(&img, &cfa, m);
                 for p in &out.data {
                     for c in 0..3 {
@@ -227,11 +234,59 @@ mod tests {
         }
     }
 
+    /// A piece of the mosaic demosaiced alone has, further than the method's footprint (12) from its edges, the same
+    /// pixels bit for bit, although its tiles start elsewhere.
+    #[test]
+    fn lmmse_does_not_depend_on_its_tiles() {
+        let img = edgy_scene(300, 270);
+        let cfa = Cfa::bayer("GBRG").unwrap();
+        let n = mosaic_from_rgb(&img, &cfa);
+        let whole = demosaic(&n, Method::Lmmse);
+        let (x0, y0, w, h) = (34, 20, 220, 200);
+        let data = (y0..y0 + h).flat_map(|y| n.data[y * 300 + x0..y * 300 + x0 + w].to_vec()).collect();
+        let part = demosaic(&Normalized { width: w, height: h, cpp: 1, data, cfa: Some(cfa) }, Method::Lmmse);
+        for y in 12..h - 12 {
+            for x in 12..w - 12 {
+                assert_eq!(part.get(x, y).map(f32::to_bits), whole.get(x0 + x, y0 + y).map(f32::to_bits), "({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn lmmse_keeps_neutral_fine_detail_better_than_ahd() {
+        // a zone plate: every frequency and direction up to the sampling limit, the same in all channels
+        let img = Rgb32f::from_fn(128, 128, |x, y| {
+            let r2 = (x as f32 - 64.0).powi(2) + (y as f32 - 64.0).powi(2);
+            [0.45 + 0.35 * (std::f32::consts::PI * r2 / 180.0).cos(); 3]
+        });
+        let cfa = Cfa::bayer("RGGB").unwrap();
+        let p = |m| psnr(&img, &run(&img, &cfa, m), 16);
+        let (ahd, lmmse) = (p(Method::Ahd), p(Method::Lmmse));
+        assert!(lmmse > ahd, "lmmse {lmmse:.1} ahd {ahd:.1}");
+    }
+
+    /// A NaN, infinite or huge sample keeps its own value and leaves every interpolated value finite.
+    #[test]
+    fn lmmse_spreads_no_bad_sample() {
+        let cfa = Cfa::bayer("RGGB").unwrap();
+        let mut n = mosaic_from_rgb(&edgy_scene(40, 36), &cfa);
+        let bad = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX, -f32::MAX];
+        for (k, i) in (0..n.data.len()).step_by(3).enumerate() {
+            n.data[i] = bad[k % bad.len()];
+        }
+        let out = demosaic(&n, Method::Lmmse);
+        for (i, p) in out.data.iter().enumerate() {
+            let own = cfa.color_at(i % 40, i / 40) as usize;
+            assert_eq!(p[own].to_bits(), n.data[i].to_bits(), "pixel {i}");
+            assert!((0..3).filter(|&c| c != own).all(|c| p[c].is_finite()), "pixel {i}: {p:?}");
+        }
+    }
+
     #[test]
     fn known_samples_are_preserved() {
         let img = edgy_scene(40, 32);
         let cfa = Cfa::bayer("GRBG").unwrap();
-        for m in [Method::Bilinear, Method::Malvar, Method::Ppg, Method::Ahd] {
+        for m in [Method::Bilinear, Method::Malvar, Method::Ppg, Method::Ahd, Method::Lmmse] {
             let out = run(&img, &cfa, m);
             for y in 0..32 {
                 for x in 0..40 {
@@ -313,9 +368,9 @@ mod tests {
     #[test]
     fn tiny_and_degenerate_inputs() {
         let cfa = Cfa::bayer("RGGB").unwrap();
-        for (w, h) in [(1, 1), (2, 2), (3, 5), (5, 3), (1, 7)] {
+        for (w, h) in [(1, 1), (2, 2), (3, 5), (5, 3), (1, 7), (4, 4), (5, 4)] {
             let img = Rgb32f::filled(w, h, [0.5; 3]);
-            for m in [Method::Bilinear, Method::Malvar, Method::Ppg, Method::Ahd] {
+            for m in [Method::Bilinear, Method::Malvar, Method::Ppg, Method::Ahd, Method::Lmmse] {
                 let out = run(&img, &cfa, m);
                 assert_eq!((out.width, out.height), (w, h));
                 assert!(out.data.iter().all(|p| p.iter().all(|v| v.is_finite())));
@@ -356,7 +411,7 @@ mod tests {
         }
         let all_nan = Normalized { width: 9, height: 7, cpp: 1, data: vec![f32::NAN; 63], cfa: Some(cfa) };
         for n in [&patchy, &all_nan] {
-            for m in [Method::Bilinear, Method::Malvar, Method::Ppg, Method::Ahd] {
+            for m in [Method::Bilinear, Method::Malvar, Method::Ppg, Method::Ahd, Method::Lmmse] {
                 let out = demosaic(n, m);
                 assert_eq!((out.width, out.height), (n.width, n.height), "{m:?}");
             }
@@ -389,7 +444,7 @@ mod tests {
         let img = smooth_scene(w, h);
         let cfa = Cfa::bayer("RGGB").unwrap();
         let n = mosaic_from_rgb(&img, &cfa);
-        for m in [Method::Bilinear, Method::Malvar, Method::Ppg, Method::Ahd] {
+        for m in [Method::Bilinear, Method::Malvar, Method::Ppg, Method::Ahd, Method::Lmmse] {
             let t = std::time::Instant::now();
             let _ = demosaic(&n, m);
             let s = t.elapsed().as_secs_f64();

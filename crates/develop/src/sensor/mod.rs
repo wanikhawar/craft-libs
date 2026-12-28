@@ -1,5 +1,5 @@
 //! Sensor-stage RAW development over [`craft_raw::RawImage`]: black/white normalization,
-//! DNG `OpcodeList1/2/3`, Bayer (AHD, PPG, Bilinear) & X-Trans demosaicing, clip-aware highlight
+//! DNG `OpcodeList1/2/3`, Bayer (AHD, LMMSE, PPG, Malvar, Bilinear) & X-Trans demosaicing, clip-aware highlight
 //! reconstruction, DNG colour matrices, `ProfileGainTableMap` evaluation, and binned previews.
 
 pub mod binned;
@@ -199,11 +199,15 @@ impl RawDevelopExt for RawImage {
 }
 
 fn develop_full(raw: &RawImage, mut n: Normalized, method: Method, wb: Option<[f32; 3]>) -> Rgb32f {
+    let guard = demosaic::ClipGuard::new(&n, method);
     let gains = wb.and_then(balance_gains).filter(|&gains| scale_mosaic(&mut n, method, gains));
     let window =
         if raw.opcodes.list3.is_empty() && method == Method::Ahd { demosaic::ahd_window(&n, raw.develop_crop(n.width, n.height)) } else { None };
     let windowed = window.is_some();
     let mut rgb = window.unwrap_or_else(|| demosaic(&n, method));
+    if let Some(guard) = guard {
+        guard.apply(&n, &mut rgb);
+    }
     drop(n);
     if let Some(gains) = gains {
         par_rows(&mut rgb.data, rgb.width, |_, row| {

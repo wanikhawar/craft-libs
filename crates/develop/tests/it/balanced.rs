@@ -55,7 +55,7 @@ fn finish(mut img: Rgb32f, wb: [f32; 3]) -> Rgb32f {
 fn layouts() -> Vec<(String, Cfa, Method)> {
     let mut v = Vec::new();
     for name in ["RGGB", "BGGR", "GRBG", "GBRG"] {
-        for m in [Method::Ahd, Method::Ppg] {
+        for m in [Method::Ahd, Method::Ppg, Method::Lmmse] {
             v.push((format!("{name} {m:?}"), Cfa::bayer(name).unwrap(), m));
         }
     }
@@ -98,7 +98,7 @@ fn every_sample_keeps_its_own_value() {
         [v * 0.6, v, v * 0.8]
     });
     let n = raw.normalized().unwrap();
-    for m in [Method::Ahd, Method::Ppg, Method::Malvar] {
+    for m in [Method::Ahd, Method::Ppg, Method::Malvar, Method::Lmmse] {
         let out = raw.develop_balanced(m, DAYLIGHT).unwrap();
         for y in 0..32 {
             for x in 0..40 {
@@ -116,7 +116,7 @@ fn unsupported_white_balance_inputs_keep_the_plain_develop_result() {
         let v = if (x / 5 + y / 4) % 2 == 0 { 0.08 } else { 0.9 };
         [v, v * 0.9, v * 1.1]
     });
-    for method in [Method::Ahd, Method::Ppg, Method::Malvar] {
+    for method in [Method::Ahd, Method::Ppg, Method::Malvar, Method::Lmmse] {
         let plain = raw.develop(method).unwrap();
         // multipliers count relative to green: equal ones are no white balance at all
         // (and finite multipliers whose ratios would overflow the scaled mosaic or the division back, review of #1328)
@@ -644,7 +644,7 @@ fn huge_float_samples_develop_unbalanced_rather_than_overflow() {
     raw.bits = 32;
     let bytes = craft_raw::write_dng(&raw, &craft_raw::DngWriteOptions::default()).unwrap();
     let decoded = craft_raw::decode(&bytes).unwrap();
-    for method in [Method::Ahd, Method::Ppg, Method::Malvar] {
+    for method in [Method::Ahd, Method::Ppg, Method::Malvar, Method::Lmmse] {
         let plain = decoded.develop(method).unwrap();
         assert!(plain.data.iter().flatten().all(|v| v.is_finite()), "{method:?} unbalanced");
         for wb in [[64.0, 1.0, 1.0], [1.0, 1.0, 1.0 / 64.0], DAYLIGHT] {
@@ -665,6 +665,24 @@ fn huge_float_samples_develop_unbalanced_rather_than_overflow() {
             assert_ne!(out, plain, "{name} {wb:?}: balanced");
         }
     }
+}
+
+/// LMMSE's long filters ring beside clipped samples, so within its footprint (12) of one its pixels are AHD's.
+#[test]
+fn lmmse_takes_ahds_pixels_beside_clipped_samples() {
+    let (w, h) = (80usize, 60usize);
+    let raw = raw_of(w, h, &Cfa::bayer("RGGB").unwrap(), DAYLIGHT, |x, y| {
+        let v = if (20..23).contains(&x) && (20..23).contains(&y) { 4.0 } else { 0.1 + 0.1 * ((x * 3 + y * 5) % 7) as f32 };
+        [v, v * 0.9, v * 0.8]
+    });
+    let ahd = raw.develop_balanced(Method::Ahd, DAYLIGHT).unwrap();
+    let lmmse = raw.develop_balanced(Method::Lmmse, DAYLIGHT).unwrap();
+    for y in 8..35 {
+        for x in 8..35 {
+            assert_eq!(lmmse.get(x, y), ahd.get(x, y), "({x}, {y})");
+        }
+    }
+    assert!((40..w).any(|x| lmmse.get(x, 45) != ahd.get(x, 45)), "away from the clipped samples it is LMMSE's");
 }
 
 /// Pixel-aspect correction changes the developed grid, so mosaic positions cannot mark it.
